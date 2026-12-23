@@ -34,7 +34,10 @@ use super::{
     inspector::{HEX_BYTES_PER_LINE, ViewMode},
     layout::Panel,
     main_view::{clock, history_messages},
-    publish::{FIELD_PAYLOAD, FIELD_QOS, FIELD_RECENT, FIELD_RETAIN, FIELD_TOPIC, PublishStage},
+    publish::{
+        FIELD_PAYLOAD, FIELD_QOS, FIELD_RECENT, FIELD_RETAIN, FIELD_TEMPLATES, FIELD_TOPIC,
+        PublishStage, TemplateTransfer,
+    },
     theme,
 };
 use mate::{certificates::CertificateKind, snake};
@@ -532,6 +535,21 @@ fn shortcut_items(state: &UiState) -> Vec<(&'static str, &'static str)> {
         .as_ref()
         .filter(|_| state.publish_typing())
     {
+        if let Some((transfer, _)) = &editor.template_transfer_prompt {
+            return vec![
+                (
+                    "Enter",
+                    match transfer {
+                        TemplateTransfer::Import => "Import",
+                        TemplateTransfer::Export => "Export",
+                    },
+                ),
+                ("Esc", "Cancel"),
+            ];
+        }
+        if editor.template_name_prompt.is_some() {
+            return vec![("Enter", "Save"), ("Esc", "Cancel")];
+        }
         if editor.file_prompt.is_some() {
             return vec![("Enter", "Load file"), ("Esc", "Cancel")];
         }
@@ -549,13 +567,22 @@ fn shortcut_items(state: &UiState) -> Vec<(&'static str, &'static str)> {
                 ("Tab", "Field"),
                 ("Esc", leave),
             ],
+            PublishStage::Edit if editor.field == FIELD_TEMPLATES => vec![
+                ("↑/↓", "Select"),
+                ("Enter", "Load"),
+                ("d", "Forget"),
+                ("Ctrl+T", "Save"),
+                ("Ctrl+I/E", "Import/export"),
+                ("Tab", "Field"),
+                ("Esc", leave),
+            ],
             PublishStage::Edit if editor.field == FIELD_PAYLOAD => vec![
                 ("Ctrl+S", "Send"),
                 ("Esc", leave),
-                ("Ctrl+J", "New line"),
                 ("Ctrl+F", "JSON layout"),
                 ("Ctrl+V", "Paste"),
-                ("Ctrl+O", "File"),
+                ("Ctrl+T", "Save template"),
+                ("Ctrl+I/E", "Import/export"),
                 ("Ctrl+U", "Clear"),
                 ("Enter", "Next field"),
                 ("←↑↓→", "Move"),
@@ -563,6 +590,8 @@ fn shortcut_items(state: &UiState) -> Vec<(&'static str, &'static str)> {
             PublishStage::Edit => vec![
                 ("Enter", "Next/Review"),
                 ("Ctrl+S", "Send"),
+                ("Ctrl+T", "Save template"),
+                ("Ctrl+I/E", "Import/export"),
                 ("Esc", leave),
                 ("Tab", "Field"),
                 ("←/→", "QoS/Retain"),
@@ -3604,9 +3633,10 @@ fn render_publish_editor(frame: &mut Frame, state: &UiState, area: Rect, docked:
         ),
     ];
     let entries = state.publish_history_of(&editor.broker_id);
+    let templates = state.publish_templates_of(&editor.broker_id);
     let inner_height = (area.height as usize).saturating_sub(2);
     let fixed = if docked { 7 } else { 8 } + usize::from(editor.error.is_some());
-    let reserved = if entries.is_empty() { 0 } else { 3 };
+    let reserved = usize::from(!entries.is_empty()) * 3 + usize::from(!templates.is_empty()) * 3;
     let payload_rows = editor
         .line_count()
         .clamp(3, 12)
@@ -3643,14 +3673,35 @@ fn render_publish_editor(frame: &mut Frame, state: &UiState, area: Rect, docked:
         ]));
     }
     lines.push(Line::from(""));
-    lines.push(match &editor.file_prompt {
-        Some(path) => Line::from(vec![
-            Span::styled("Load file: ", theme::bold().fg(theme::ACCENT)),
-            Span::raw(path.clone()),
-            Span::styled("\u{258c}", Style::default().fg(theme::ACCENT)),
-        ]),
-        None => Line::from(""),
-    });
+    lines.push(
+        match (
+            &editor.template_transfer_prompt,
+            &editor.template_name_prompt,
+            &editor.file_prompt,
+        ) {
+            (Some((TemplateTransfer::Import, path)), _, _) => Line::from(vec![
+                Span::styled("Import templates: ", theme::bold().fg(theme::ACCENT)),
+                Span::raw(path.clone()),
+                Span::styled("\u{258c}", Style::default().fg(theme::ACCENT)),
+            ]),
+            (Some((TemplateTransfer::Export, path)), _, _) => Line::from(vec![
+                Span::styled("Export templates: ", theme::bold().fg(theme::ACCENT)),
+                Span::raw(path.clone()),
+                Span::styled("\u{258c}", Style::default().fg(theme::ACCENT)),
+            ]),
+            (None, Some(name), _) => Line::from(vec![
+                Span::styled("Template name: ", theme::bold().fg(theme::ACCENT)),
+                Span::raw(name.clone()),
+                Span::styled("\u{258c}", Style::default().fg(theme::ACCENT)),
+            ]),
+            (None, None, Some(path)) => Line::from(vec![
+                Span::styled("Load file: ", theme::bold().fg(theme::ACCENT)),
+                Span::raw(path.clone()),
+                Span::styled("\u{258c}", Style::default().fg(theme::ACCENT)),
+            ]),
+            (None, None, None) => Line::from(""),
+        },
+    );
     let (cursor_line, cursor_col) = editor.line_col();
     lines.push(Line::from(Span::styled(
         if editor.field == FIELD_PAYLOAD {
@@ -3704,6 +3755,50 @@ fn render_publish_editor(frame: &mut Frame, state: &UiState, area: Rect, docked:
                 truncate(&entry.topic, topic_width)
             );
             let selected = focused && index == editor.history_selection;
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "{} {}",
+                    if selected { ">" } else { " " },
+                    truncate(&text, width.saturating_sub(2))
+                ),
+                if selected {
+                    theme::selection()
+                } else {
+                    theme::muted()
+                },
+            )));
+        }
+    }
+    if !templates.is_empty() {
+        lines.push(Line::from(""));
+        let focused = editor.field == FIELD_TEMPLATES;
+        lines.push(Line::from(Span::styled(
+            if focused {
+                "Publish templates \u{2014} Enter loads one, d forgets it"
+            } else {
+                "Publish templates \u{2014} Ctrl+T saves, \u{2193} to choose"
+            },
+            theme::bold(),
+        )));
+        let width = area.width.saturating_sub(4) as usize;
+        let room = (area.height as usize)
+            .saturating_sub(lines.len() + 3)
+            .clamp(1, 8);
+        let scroll = (editor.template_selection + 1).saturating_sub(room);
+        for (index, template) in templates.iter().enumerate().skip(scroll).take(room) {
+            let topic_width = (width / 3).clamp(10, 36);
+            let payload = template.payload.lines().next().unwrap_or("");
+            let flags = format!(
+                "Q{}{}",
+                template.qos,
+                if template.retain { " R" } else { "" }
+            );
+            let text = format!(
+                "{:<20} {flags:<4} {:<topic_width$} {payload}",
+                truncate(&template.name, 20),
+                truncate(&template.topic, topic_width)
+            );
+            let selected = focused && index == editor.template_selection;
             lines.push(Line::from(Span::styled(
                 format!(
                     "{} {}",

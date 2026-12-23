@@ -28,6 +28,36 @@ pub struct PublishHistoryEntry {
     pub sent_at: u64,
 }
 
+/// A named publish draft kept per broker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishTemplate {
+    pub name: String,
+    pub topic: String,
+    pub payload: String,
+    pub qos: u8,
+    pub retain: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PublishTemplateFile {
+    #[serde(default)]
+    pub templates: Vec<PublishTemplate>,
+}
+
+pub const MAX_PUBLISH_TEMPLATES: usize = 50;
+
+pub fn remember_template(templates: &mut Vec<PublishTemplate>, template: PublishTemplate) {
+    if template.name.trim().is_empty() {
+        return;
+    }
+    if template.payload.len() > MAX_REMEMBERED_PAYLOAD {
+        return;
+    }
+    templates.retain(|known| known.name != template.name);
+    templates.insert(0, template);
+    templates.truncate(MAX_PUBLISH_TEMPLATES);
+}
+
 /// Newest first; an identical earlier message moves to the front instead of being listed twice.
 pub fn remember_publish(history: &mut Vec<PublishHistoryEntry>, entry: PublishHistoryEntry) {
     if entry.payload.len() > MAX_REMEMBERED_PAYLOAD {
@@ -126,6 +156,8 @@ pub struct UiSettings {
     pub favorites: BTreeMap<String, BTreeSet<String>>,
     /// Recently published messages per broker ID.
     pub publish_history: BTreeMap<String, Vec<PublishHistoryEntry>>,
+    /// Named publish drafts per broker ID.
+    pub publish_templates: BTreeMap<String, Vec<PublishTemplate>>,
 }
 
 impl UiSettings {
@@ -161,6 +193,7 @@ impl UiSettings {
         }
         rename_keys(&mut self.favorites, old, new);
         rename_keys(&mut self.publish_history, old, new);
+        rename_keys(&mut self.publish_templates, old, new);
     }
 
     /// Applies what this instance changed (`mine` against its `base`) to what another instance may
@@ -178,6 +211,11 @@ impl UiSettings {
             &mine.publish_history,
             &mut disk.publish_history,
         );
+        merge_map(
+            &base.publish_templates,
+            &mine.publish_templates,
+            &mut disk.publish_templates,
+        );
         disk
     }
 
@@ -188,6 +226,9 @@ impl UiSettings {
         normalized.favorites.retain(|_, topics| !topics.is_empty());
         normalized
             .publish_history
+            .retain(|_, list| !list.is_empty());
+        normalized
+            .publish_templates
             .retain(|_, list| !list.is_empty());
         let encoded =
             toml::to_string_pretty(&normalized).context("could not serialize UI state")?;
@@ -272,6 +313,60 @@ mod tests {
         let loaded = UiSettings::load(directory.path()).unwrap();
         assert_eq!(loaded.publish_history.len(), 1);
         assert_eq!(loaded.publish_history["plant"], history);
+    }
+
+    #[test]
+    fn publish_templates_are_named_deduplicated_bounded_and_persisted_per_broker() {
+        let template = |name: &str, topic: &str| PublishTemplate {
+            name: name.to_owned(),
+            topic: topic.to_owned(),
+            payload: r#"{"value":1}"#.to_owned(),
+            qos: 1,
+            retain: false,
+        };
+        let mut templates = Vec::new();
+        remember_template(&mut templates, template("Start", "plant/start"));
+        remember_template(&mut templates, template("Stop", "plant/stop"));
+        remember_template(&mut templates, template("Start", "plant/start/changed"));
+        assert_eq!(templates.len(), 2);
+        assert_eq!(templates[0].name, "Start");
+        assert_eq!(templates[0].topic, "plant/start/changed");
+
+        for index in 0..MAX_PUBLISH_TEMPLATES + 5 {
+            remember_template(
+                &mut templates,
+                template(&format!("Template {index}"), "plant/value"),
+            );
+        }
+        assert_eq!(templates.len(), MAX_PUBLISH_TEMPLATES);
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut settings = UiSettings::default();
+        settings
+            .publish_templates
+            .insert("plant".to_owned(), templates.clone());
+        settings.save(directory.path()).unwrap();
+        let loaded = UiSettings::load(directory.path()).unwrap();
+        assert_eq!(loaded.publish_templates["plant"], templates);
+    }
+
+    #[test]
+    fn publish_template_transfer_file_round_trips() {
+        let file = PublishTemplateFile {
+            templates: vec![PublishTemplate {
+                name: "Start".to_owned(),
+                topic: "plant/start".to_owned(),
+                payload: r#"{"value":1}"#.to_owned(),
+                qos: 1,
+                retain: true,
+            }],
+        };
+        let encoded = toml::to_string_pretty(&file).unwrap();
+        assert!(encoded.contains("[[templates]]"));
+        assert_eq!(
+            toml::from_str::<PublishTemplateFile>(&encoded).unwrap(),
+            file
+        );
     }
 
     #[test]
@@ -382,6 +477,7 @@ mod tests {
                     )
                 })
                 .collect(),
+            publish_templates: BTreeMap::new(),
         }
     }
 

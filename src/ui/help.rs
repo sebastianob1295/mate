@@ -313,6 +313,14 @@ const VIEWS: &[Block] = &[
         "Ctrl+O",
         "Load the payload from a UTF-8 text file (path, ~/ allowed; replaces the payload, one trailing line break is dropped)",
     ),
+    Entry(
+        "Ctrl+T",
+        "Save the current draft as a named template; the template list loads and forgets entries",
+    ),
+    Entry(
+        "Ctrl+I  Ctrl+E",
+        "Import templates from / export templates to a TOML file",
+    ),
     Entry("Earlier messages", "↑↓ select, Enter loads, d forgets"),
     Entry("y  n", "In the review: send / go back"),
     Section("Publish panel"),

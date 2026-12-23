@@ -73,7 +73,8 @@ Status reflects implemented and locally verified behavior, not planned architect
 - DONE: Publish dialog (`p`) with review step, QoS and retain, warnings for retained and retained-delete (empty payload) messages, bracketed paste for multi-line payloads. Read-only by default: a profile must opt in (`allow_publish`, `w` in the broker manager or `broker edit --allow-publish true`), and the MQTT runtime refuses to publish otherwise, whatever the front end. Verified end to end against a local Mosquitto (TUI session with paste and retained message, plus an integration test); not verified against a production broker.
 - DONE: Publish history: the dialog lists the last 20 sent messages per broker below the fields; they can be loaded, edited and sent again.
 - DONE: payload from a UTF-8 text file (`Ctrl+O` in the payload field).
-- TODO: Publish templates, binary payload files, confirmation of the permission change.
+- DONE: Named publish templates per broker (`Ctrl+T`, load/delete in the publish dialog and panel), TOML import/export and `ui-state.toml` persistence.
+- TODO: Binary payload files, confirmation of the permission change.
 
 ## Phases 6-7 - Advanced features and release
 

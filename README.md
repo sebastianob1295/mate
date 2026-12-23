@@ -72,6 +72,8 @@ The status bar shows the connected broker, its connection state and, only for an
 | `c`, `C`, `t` | Copy value / payload / topic (`c` copies the payload in the topic and history panels) |
 | `Ctrl+S` | Send the selected history message again, as received (history panel; needs publishing allowed) |
 | `Ctrl+O` | In the publish dialog's or panel's payload field: load the payload from a text file |
+| `Ctrl+T` | Save the current publish draft as a named template; templates are kept per broker in `ui-state.toml` |
+| `Ctrl+I`, `Ctrl+E` | Import or export named publish templates as TOML in the publish dialog/panel |
 | `Ctrl+V` | Paste the clipboard into the focused text field (publish payload, filters, ...) |
 | `Ctrl+B` | In the publish dialog or panel: send to the next connected broker that allows publishing (several brokers) |
 | `P` | Show/hide the publish panel docked below the panes (the draft is kept; `Esc` leaves it, `p` still opens the dialog) |

@@ -36,7 +36,7 @@ use mate::{
     stats::RateMeter,
     stream::{StreamLog, StreamMessage},
     topics::{Message, MessageMeta, TopicStore, valid_topic_filter},
-    ui_state::{LogSettings, PublishHistoryEntry, UiSettings},
+    ui_state::{LogSettings, PublishHistoryEntry, PublishTemplate, UiSettings},
 };
 
 pub use render::render;
@@ -212,6 +212,8 @@ pub struct UiState {
     persisted: UiSettings,
     /// Messages published per broker, newest first; saved with the other UI settings.
     publish_history: BTreeMap<String, Vec<PublishHistoryEntry>>,
+    /// Named publish templates per broker, newest first.
+    publish_templates: BTreeMap<String, Vec<PublishTemplate>>,
     persist_failed: bool,
 }
 
@@ -277,6 +279,7 @@ impl UiState {
             test_results: HashMap::new(),
             persisted: UiSettings::default(),
             publish_history: BTreeMap::new(),
+            publish_templates: BTreeMap::new(),
             persist_failed: false,
         };
         match UiSettings::load(state.broker_store.root()) {
@@ -285,6 +288,7 @@ impl UiState {
                     state.main.layout.apply(layout);
                 }
                 state.publish_history = saved.publish_history.clone();
+                state.publish_templates = saved.publish_templates.clone();
                 state.log = saved.logging.clone();
                 state.persisted = saved;
             }
@@ -472,6 +476,9 @@ impl UiState {
         }
         if let Some(history) = self.publish_history.remove(old) {
             self.publish_history.insert(new.to_owned(), history);
+        }
+        if let Some(templates) = self.publish_templates.remove(old) {
+            self.publish_templates.insert(new.to_owned(), templates);
         }
         self.persisted.rename_broker(old, new);
         self.config.brokers.retain(|profile| profile.id != old);
@@ -1024,6 +1031,12 @@ impl UiState {
         wanted.logging = self.log.clone();
         wanted.publish_history = self
             .publish_history
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(broker, list)| (broker.clone(), list.clone()))
+            .collect();
+        wanted.publish_templates = self
+            .publish_templates
             .iter()
             .filter(|(_, list)| !list.is_empty())
             .map(|(broker, list)| (broker.clone(), list.clone()))
@@ -3576,6 +3589,98 @@ mod tests {
     }
 
     #[test]
+    fn publish_templates_can_be_exported_and_imported_in_the_editor() {
+        let (mut state, _directory) = writable_state(&[("cmd", "1")]);
+        press(&mut state, "p");
+        {
+            let editor = state.publish_editor.as_mut().unwrap();
+            editor.topic = "plant/cmd".to_owned();
+            editor.topic_cursor = editor.topic.chars().count();
+            editor.payload = r#"{"value":1}"#.to_owned();
+            editor.cursor = editor.payload.chars().count();
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        for character in "Start".chars() {
+            handle_key(&mut state, KeyCode::Char(character));
+        }
+        handle_key(&mut state, KeyCode::Enter);
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("templates.toml");
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+        );
+        for character in path.to_string_lossy().chars() {
+            handle_key(&mut state, KeyCode::Char(character));
+        }
+        handle_key(&mut state, KeyCode::Enter);
+        assert!(path.is_file());
+
+        let broker = state.default_publish_broker().unwrap_or_default();
+        state.publish_templates.remove(&broker);
+        assert!(state.publish_templates_of(&broker).is_empty());
+
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::CONTROL),
+        );
+        for character in path.to_string_lossy().chars() {
+            handle_key(&mut state, KeyCode::Char(character));
+        }
+        handle_key(&mut state, KeyCode::Enter);
+        assert_eq!(state.publish_templates_of(&broker).len(), 1);
+        assert_eq!(state.publish_templates_of(&broker)[0].name, "Start");
+    }
+
+    #[test]
+    fn named_publish_templates_can_be_saved_loaded_and_deleted() {
+        let (mut state, _directory) = writable_state(&[("cmd", "1")]);
+        press(&mut state, "p");
+
+        {
+            let editor = state.publish_editor.as_mut().unwrap();
+            editor.topic = "plant/cmd".to_owned();
+            editor.topic_cursor = editor.topic.chars().count();
+            editor.payload = r#"{"value":1}"#.to_owned();
+            editor.cursor = editor.payload.chars().count();
+            editor.qos = 1;
+            editor.retain = true;
+        }
+        handle_key_event(
+            &mut state,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        for character in "Start".chars() {
+            handle_key(&mut state, KeyCode::Char(character));
+        }
+        handle_key(&mut state, KeyCode::Enter);
+
+        let broker = state.default_publish_broker().unwrap_or_default();
+        assert_eq!(state.publish_templates_of(&broker).len(), 1);
+        assert_eq!(state.publish_templates_of(&broker)[0].name, "Start");
+        assert!(screen(&mut state, 120, 36).contains("Publish templates"));
+
+        let store = state.broker_store.clone();
+        let reloaded = UiState::new(store.load().unwrap(), store, None);
+        assert_eq!(reloaded.publish_templates_of(&broker).len(), 1);
+
+        state.publish_editor.as_mut().unwrap().field = publish::FIELD_TEMPLATES;
+        handle_key(&mut state, KeyCode::Enter);
+        let editor = state.publish_editor.as_ref().unwrap();
+        assert_eq!(editor.topic, "plant/cmd");
+        assert_eq!(editor.payload, r#"{"value":1}"#);
+        assert_eq!((editor.qos, editor.retain), (1, true));
+
+        state.publish_editor.as_mut().unwrap().field = publish::FIELD_TEMPLATES;
+        handle_key(&mut state, KeyCode::Char('d'));
+        assert!(state.publish_templates_of(&broker).is_empty());
+    }
+
+    #[test]
     fn publish_dialog_lists_earlier_messages_below_the_fields_for_editing() {
         let request = |topic: &str, payload: &str| PublishRequest {
             topic: topic.to_owned(),
@@ -5907,7 +6012,7 @@ mod tests {
             "{footer}"
         );
         assert!(
-            footer.contains("[Ctrl+V] Paste") && footer.contains("[Ctrl+U] Clear"),
+            footer.contains("[Ctrl+V] Paste") && footer.contains("[Ctrl+I/E] Import/export"),
             "{footer}"
         );
         assert!(
