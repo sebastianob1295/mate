@@ -2,6 +2,13 @@
 
 All notable changes to MATE are recorded here. Entries describe behavior that is implemented and tested; see [ROADMAP.md](ROADMAP.md) for what is still open.
 
+## Unreleased
+
+### Added
+
+- Named publish templates in the publish dialog and docked publish panel: `Ctrl+T` saves the current topic, payload, QoS and retain value under a name, while the template list loads or deletes entries. Templates are kept per broker in `ui-state.toml`.
+- Publish template TOML import/export in the TUI (`Ctrl+I`/`Ctrl+E`) and CLI (`mate broker import-templates`/`export-templates`).
+
 ## 0.10.1 - 2026-12-08
 
 ### Changed

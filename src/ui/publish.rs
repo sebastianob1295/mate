@@ -3,7 +3,10 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use mate::{
     mqtt::{PublishRequest, validate_publish},
-    ui_state::{PublishHistoryEntry, remember_publish},
+    ui_state::{
+        PublishHistoryEntry, PublishTemplate, PublishTemplateFile, remember_publish,
+        remember_template,
+    },
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +22,8 @@ pub const FIELD_QOS: usize = 2;
 pub const FIELD_RETAIN: usize = 3;
 /// The list of earlier messages below the fields; only reachable when there are any.
 pub const FIELD_RECENT: usize = 4;
+/// The list of named templates below the fields and history.
+pub const FIELD_TEMPLATES: usize = 5;
 
 pub(super) fn byte_at(text: &str, chars: usize) -> usize {
     text.char_indices()
@@ -50,6 +55,12 @@ pub enum PublishStage {
     Review,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateTransfer {
+    Import,
+    Export,
+}
+
 #[derive(Debug, Clone)]
 pub struct PublishEditor {
     pub topic: String,
@@ -65,6 +76,11 @@ pub struct PublishEditor {
     /// Lives in the publish panel instead of a dialog.
     pub docked: bool,
     pub history_selection: usize,
+    pub template_selection: usize,
+    /// Name being typed when Ctrl+T saves the current draft.
+    pub template_name_prompt: Option<String>,
+    /// Path being typed after Ctrl+I or Ctrl+E.
+    pub template_transfer_prompt: Option<(TemplateTransfer, String)>,
     /// Path being typed after Ctrl+O.
     pub file_prompt: Option<String>,
     pub error: Option<String>,
@@ -372,6 +388,9 @@ impl UiState {
             stage: PublishStage::Edit,
             docked,
             history_selection: 0,
+            template_selection: 0,
+            template_name_prompt: None,
+            template_transfer_prompt: None,
             file_prompt: None,
             error: None,
             broker_id: self.default_publish_broker().unwrap_or_default(),
@@ -454,7 +473,10 @@ impl UiState {
         if docked
             && key.code == KeyCode::Esc
             && self.publish_editor.as_ref().is_some_and(|editor| {
-                editor.stage == PublishStage::Edit && editor.file_prompt.is_none()
+                editor.stage == PublishStage::Edit
+                    && editor.file_prompt.is_none()
+                    && editor.template_name_prompt.is_none()
+                    && editor.template_transfer_prompt.is_none()
             })
         {
             self.main.focus = Panel::Topics;
@@ -466,6 +488,30 @@ impl UiState {
             self.publish_send_now()
         } else if ctrl && key.code == KeyCode::Char('b') {
             self.cycle_publish_broker();
+            UiAction::None
+        } else if ctrl && key.code == KeyCode::Char('i') {
+            if let Some(editor) = self.publish_editor.as_mut()
+                && editor.stage == PublishStage::Edit
+            {
+                editor.template_transfer_prompt = Some((TemplateTransfer::Import, String::new()));
+                editor.error = None;
+            }
+            UiAction::None
+        } else if ctrl && key.code == KeyCode::Char('e') {
+            if let Some(editor) = self.publish_editor.as_mut()
+                && editor.stage == PublishStage::Edit
+            {
+                editor.template_transfer_prompt = Some((TemplateTransfer::Export, String::new()));
+                editor.error = None;
+            }
+            UiAction::None
+        } else if ctrl && key.code == KeyCode::Char('t') {
+            if let Some(editor) = self.publish_editor.as_mut()
+                && editor.stage == PublishStage::Edit
+            {
+                editor.template_name_prompt = Some(String::new());
+                editor.error = None;
+            }
             UiAction::None
         } else if self.publish_payload_shortcut(key) {
             UiAction::None
@@ -493,6 +539,159 @@ impl UiState {
         self.publish_history
             .get(broker_id)
             .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn publish_templates_of(&self, broker_id: &str) -> &[PublishTemplate] {
+        self.publish_templates
+            .get(broker_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn transfer_publish_templates(&mut self, editor: &mut PublishEditor) {
+        let Some((transfer, path)) = editor.template_transfer_prompt.take() else {
+            return;
+        };
+        let path = path.trim();
+        if path.is_empty() {
+            editor.template_transfer_prompt = Some((transfer, String::new()));
+            editor.error = Some("Enter a TOML file path".to_owned());
+            return;
+        }
+        match transfer {
+            TemplateTransfer::Export => {
+                let templates = self.publish_templates_of(&editor.broker_id).to_vec();
+                let encoded = match toml::to_string_pretty(&PublishTemplateFile { templates }) {
+                    Ok(encoded) => encoded,
+                    Err(error) => {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Export, path.to_owned()));
+                        editor.error = Some(format!("Could not encode templates: {error}"));
+                        return;
+                    }
+                };
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                {
+                    Ok(mut file) => {
+                        use std::io::Write;
+                        if let Err(error) = file.write_all(encoded.as_bytes()) {
+                            editor.template_transfer_prompt =
+                                Some((TemplateTransfer::Export, path.to_owned()));
+                            editor.error = Some(format!("Could not export templates: {error}"));
+                        } else {
+                            editor.error = None;
+                            self.notify("Publish templates exported", false);
+                        }
+                    }
+                    Err(error) => {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Export, path.to_owned()));
+                        editor.error = Some(format!("Could not export templates: {error}"));
+                    }
+                }
+            }
+            TemplateTransfer::Import => {
+                let source = match std::fs::read_to_string(path) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Import, path.to_owned()));
+                        editor.error = Some(format!("Could not read templates: {error}"));
+                        return;
+                    }
+                };
+                let file: PublishTemplateFile = match toml::from_str(&source) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Import, path.to_owned()));
+                        editor.error = Some(format!("Invalid publish template TOML: {error}"));
+                        return;
+                    }
+                };
+                let mut imported = 0usize;
+                for template in file.templates {
+                    if template.name.trim().is_empty()
+                        || template.qos > 2
+                        || template.payload.len() > mate::ui_state::MAX_REMEMBERED_PAYLOAD
+                    {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Import, path.to_owned()));
+                        editor.error =
+                            Some(format!("Invalid publish template '{}'", template.name));
+                        return;
+                    }
+                    if let Err(error) = validate_publish(&PublishRequest {
+                        topic: template.topic.clone(),
+                        payload: template.payload.clone().into_bytes(),
+                        qos: template.qos,
+                        retain: template.retain,
+                        user_properties: Vec::new(),
+                    }) {
+                        editor.template_transfer_prompt =
+                            Some((TemplateTransfer::Import, path.to_owned()));
+                        editor.error =
+                            Some(format!("Invalid template '{}': {error:#}", template.name));
+                        return;
+                    }
+                    remember_template(
+                        self.publish_templates
+                            .entry(editor.broker_id.clone())
+                            .or_default(),
+                        template,
+                    );
+                    imported += 1;
+                }
+                self.persist_ui_settings();
+                editor.error = None;
+                self.notify(format!("Imported {imported} publish templates"), false);
+            }
+        }
+    }
+
+    fn save_publish_template(&mut self, editor: &mut PublishEditor) {
+        let Some(name) = editor
+            .template_name_prompt
+            .take()
+            .map(|name| name.trim().to_owned())
+        else {
+            return;
+        };
+        if name.is_empty() {
+            editor.template_name_prompt = Some(String::new());
+            editor.error = Some("Enter a template name".to_owned());
+            return;
+        }
+        if let Err(error) = validate_publish(&editor.request()) {
+            editor.template_name_prompt = Some(name);
+            editor.error = Some(format!("{error:#}"));
+            return;
+        }
+        if editor.payload.len() > mate::ui_state::MAX_REMEMBERED_PAYLOAD {
+            editor.template_name_prompt = Some(name);
+            editor.error = Some(format!(
+                "Template payload is larger than {} bytes",
+                mate::ui_state::MAX_REMEMBERED_PAYLOAD
+            ));
+            return;
+        }
+        let template = PublishTemplate {
+            name,
+            topic: editor.topic.trim().to_owned(),
+            payload: editor.payload.clone(),
+            qos: editor.qos,
+            retain: editor.retain,
+        };
+        let broker_id = editor.broker_id.clone();
+        remember_template(
+            self.publish_templates.entry(broker_id).or_default(),
+            template,
+        );
+        self.persist_ui_settings();
+        editor.error = None;
+        self.notify("Publish template saved", false);
     }
 
     /// Messages published to the broker a new message would go to.
@@ -592,6 +791,43 @@ impl UiState {
             };
         }
         editor.error = None;
+        if let Some((transfer, path)) = editor.template_transfer_prompt.as_mut() {
+            match code {
+                KeyCode::Esc => editor.template_transfer_prompt = None,
+                KeyCode::Enter => {
+                    let transfer = *transfer;
+                    let path = std::mem::take(path);
+                    editor.template_transfer_prompt = Some((transfer, path));
+                    self.transfer_publish_templates(&mut editor);
+                    self.publish_editor = Some(editor);
+                    return UiAction::None;
+                }
+                KeyCode::Backspace => {
+                    path.pop();
+                }
+                KeyCode::Char(character) => path.push(character),
+                _ => {}
+            }
+            self.publish_editor = Some(editor);
+            return UiAction::None;
+        }
+        if let Some(name) = editor.template_name_prompt.as_mut() {
+            match code {
+                KeyCode::Esc => editor.template_name_prompt = None,
+                KeyCode::Enter => {
+                    self.save_publish_template(&mut editor);
+                    self.publish_editor = Some(editor);
+                    return UiAction::None;
+                }
+                KeyCode::Backspace => {
+                    name.pop();
+                }
+                KeyCode::Char(character) => name.push(character),
+                _ => {}
+            }
+            self.publish_editor = Some(editor);
+            return UiAction::None;
+        }
         if let Some(path) = editor.file_prompt.as_mut() {
             match code {
                 KeyCode::Esc => editor.file_prompt = None,
@@ -613,16 +849,41 @@ impl UiState {
             return UiAction::None;
         }
         let recent = self.publish_history_of(&editor.broker_id).to_vec();
-        let fields = if recent.is_empty() {
-            FIELD_COUNT
-        } else {
-            FIELD_COUNT + 1
-        };
+        let templates = self.publish_templates_of(&editor.broker_id).to_vec();
         editor.history_selection = editor.history_selection.min(recent.len().saturating_sub(1));
+        editor.template_selection = editor
+            .template_selection
+            .min(templates.len().saturating_sub(1));
         match code {
             KeyCode::Esc => return UiAction::None,
-            KeyCode::Tab => editor.field = (editor.field + 1) % fields,
-            KeyCode::BackTab => editor.field = (editor.field + fields - 1) % fields,
+            KeyCode::Tab => {
+                let mut values = vec![0, 1, 2, 3];
+                if !recent.is_empty() {
+                    values.push(FIELD_RECENT);
+                }
+                if !templates.is_empty() {
+                    values.push(FIELD_TEMPLATES);
+                }
+                let position = values
+                    .iter()
+                    .position(|value| *value == editor.field)
+                    .unwrap_or(0);
+                editor.field = values[(position + 1) % values.len()];
+            }
+            KeyCode::BackTab => {
+                let mut values = vec![0, 1, 2, 3];
+                if !recent.is_empty() {
+                    values.push(FIELD_RECENT);
+                }
+                if !templates.is_empty() {
+                    values.push(FIELD_TEMPLATES);
+                }
+                let position = values
+                    .iter()
+                    .position(|value| *value == editor.field)
+                    .unwrap_or(0);
+                editor.field = values[(position + values.len() - 1) % values.len()];
+            }
             KeyCode::Down if editor.field == FIELD_RECENT => {
                 if editor.history_selection + 1 < recent.len() {
                     editor.history_selection += 1;
@@ -637,14 +898,73 @@ impl UiState {
                     editor.field = FIELD_RETAIN;
                 }
             }
+            KeyCode::Down if editor.field == FIELD_TEMPLATES => {
+                if editor.template_selection + 1 < templates.len() {
+                    editor.template_selection += 1;
+                } else {
+                    editor.field = FIELD_TOPIC;
+                }
+            }
+            KeyCode::Up if editor.field == FIELD_TEMPLATES => {
+                if editor.template_selection > 0 {
+                    editor.template_selection -= 1;
+                } else if !recent.is_empty() {
+                    editor.field = FIELD_RECENT;
+                } else {
+                    editor.field = FIELD_RETAIN;
+                }
+            }
+            KeyCode::Enter if editor.field == FIELD_TEMPLATES => {
+                if let Some(template) = templates.get(editor.template_selection) {
+                    editor.set_topic(&template.topic);
+                    editor.set_payload(&template.payload);
+                    editor.qos = template.qos;
+                    editor.retain = template.retain;
+                }
+                editor.field = FIELD_PAYLOAD;
+            }
+            KeyCode::Char('d') | KeyCode::Delete if editor.field == FIELD_TEMPLATES => {
+                let selected = editor.template_selection;
+                if let Some(list) = self.publish_templates.get_mut(&editor.broker_id)
+                    && selected < list.len()
+                {
+                    list.remove(selected);
+                    if list.is_empty() {
+                        editor.field = FIELD_PAYLOAD;
+                    }
+                }
+                self.persist_ui_settings();
+            }
             KeyCode::Down if editor.field == FIELD_PAYLOAD && editor.move_vertical(1) => {}
             KeyCode::Up if editor.field == FIELD_PAYLOAD && editor.move_vertical(-1) => {}
             KeyCode::Down => {
-                editor.field = (editor.field + 1) % fields;
+                let mut values = vec![0, 1, 2, 3];
+                if !recent.is_empty() {
+                    values.push(FIELD_RECENT);
+                }
+                if !templates.is_empty() {
+                    values.push(FIELD_TEMPLATES);
+                }
+                let position = values
+                    .iter()
+                    .position(|value| *value == editor.field)
+                    .unwrap_or(0);
+                editor.field = values[(position + 1) % values.len()];
                 editor.history_selection = 0;
             }
             KeyCode::Up => {
-                editor.field = (editor.field + fields - 1) % fields;
+                let mut values = vec![0, 1, 2, 3];
+                if !recent.is_empty() {
+                    values.push(FIELD_RECENT);
+                }
+                if !templates.is_empty() {
+                    values.push(FIELD_TEMPLATES);
+                }
+                let position = values
+                    .iter()
+                    .position(|value| *value == editor.field)
+                    .unwrap_or(0);
+                editor.field = values[(position + values.len() - 1) % values.len()];
                 editor.history_selection = recent.len().saturating_sub(1);
             }
             KeyCode::Enter if editor.field == FIELD_RECENT => {
@@ -783,6 +1103,9 @@ mod tests {
             stage: PublishStage::Edit,
             docked: false,
             history_selection: 0,
+            template_selection: 0,
+            template_name_prompt: None,
+            template_transfer_prompt: None,
             file_prompt: None,
             error: None,
             broker_id: String::new(),

@@ -238,6 +238,16 @@ enum BrokerCommand {
     Import {
         path: PathBuf,
     },
+    /// Export all named publish templates of a broker to a TOML file.
+    ExportTemplates {
+        id: String,
+        path: PathBuf,
+    },
+    /// Import named publish templates for a broker from a TOML file.
+    ImportTemplates {
+        id: String,
+        path: PathBuf,
+    },
     ImportCertificates {
         directory: PathBuf,
     },
@@ -617,6 +627,71 @@ async fn run_broker_command(command: BrokerCommand, store: BrokerStore) -> Resul
                 .map_err(|error| anyhow::anyhow!("invalid broker profile TOML: {error}"))?;
             let profile = store.import_profile(profile)?;
             println!("imported broker {} as {}", profile.name, profile.id);
+        }
+        BrokerCommand::ExportTemplates { id, path } => {
+            store.get(&id)?;
+            let settings = mate::ui_state::UiSettings::load(store.root())?;
+            let templates = settings
+                .publish_templates
+                .get(&id)
+                .cloned()
+                .unwrap_or_default();
+            let encoded =
+                toml::to_string_pretty(&mate::ui_state::PublishTemplateFile { templates })?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|error| {
+                    anyhow::anyhow!(
+                        "could not create template export {}: {error}",
+                        path.display()
+                    )
+                })?;
+            std::io::Write::write_all(&mut file, encoded.as_bytes())?;
+            println!("exported publish templates to {}", path.display());
+        }
+        BrokerCommand::ImportTemplates { id, path } => {
+            store.get(&id)?;
+            let source = fs::read_to_string(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "could not read publish templates {}: {error}",
+                    path.display()
+                )
+            })?;
+            let file: mate::ui_state::PublishTemplateFile = toml::from_str(&source)
+                .map_err(|error| anyhow::anyhow!("invalid publish template TOML: {error}"))?;
+            let mut settings = mate::ui_state::UiSettings::load(store.root())?;
+            let templates = settings.publish_templates.entry(id.clone()).or_default();
+            let mut imported = 0usize;
+            for template in file.templates {
+                anyhow::ensure!(
+                    !template.name.trim().is_empty(),
+                    "publish template name must not be empty"
+                );
+                anyhow::ensure!(
+                    template.qos <= 2,
+                    "publish template '{}' has invalid QoS",
+                    template.name
+                );
+                anyhow::ensure!(
+                    template.payload.len() <= mate::ui_state::MAX_REMEMBERED_PAYLOAD,
+                    "publish template '{}' is larger than {} bytes",
+                    template.name,
+                    mate::ui_state::MAX_REMEMBERED_PAYLOAD
+                );
+                mate::mqtt::validate_publish(&mate::mqtt::PublishRequest {
+                    topic: template.topic.clone(),
+                    payload: template.payload.clone().into_bytes(),
+                    qos: template.qos,
+                    retain: template.retain,
+                    user_properties: Vec::new(),
+                })?;
+                mate::ui_state::remember_template(templates, template);
+                imported += 1;
+            }
+            settings.save(store.root())?;
+            println!("imported {imported} publish templates for broker {id}");
         }
         BrokerCommand::ImportCertificates { directory } => {
             let profile = CertificateService::new(store).import_bundle(&directory)?;
